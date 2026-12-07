@@ -1,18 +1,19 @@
-name: CI/CD for app
 
+name: CI/CD for app
 
 on:
   workflow_dispatch:
 
+  # Enable this later if you want automatic builds on push
   # push:
   #   branches:
   #     - main
 
 env:
   AWS_REGION: us-east-1
-  ECR_REGISTRY: ${{ secrets.ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
-  
-  FRONTEND_SERVICES: "main appliances auto beauty books computers earphones electronics fashion food furniture googlegrocery googlemusic googlepay home mobiles sports toys two-wheelers"
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+
+  FRONTEND_SERVICES: "main appliances auto beauty books computers earphones electronics fashion food furniture googlegrocery googlemusic googlepay home mobiles sports toys two-wheeler"
   BACKEND_SERVICE: "backend"
 
 permissions:
@@ -20,98 +21,111 @@ permissions:
 
 jobs:
   deploy:
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]') }}
     runs-on: ubuntu-latest
 
+    environment:
+      name: production
+
     steps:
-      # -------------------------
       # Checkout
-      # -------------------------
-      - name: 🧾 Checkout repository
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GIT_PAT }}
 
-      # -------------------------
       # AWS Credentials
-      # -------------------------
-      - name: 🔧 Configure AWS credentials
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # -------------------------
       # ECR Login
-      # -------------------------
-      - name: 📦 Login to Amazon ECR
+      - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # -------------------------
-      # Build & Push Images
-      # -------------------------
-      - name: 🛠 Build and Push Docker Images
+      # Build and Push Images
+      - name: Build and Push Docker Images
         run: |
           set -e
           IMAGE_TAG="${GITHUB_SHA}"
 
-          # -------- Frontend --------
+          # Frontend services
           for service in $FRONTEND_SERVICES; do
             FOLDER="frontend/$service"
             REPO_NAME="shopping-site-$service"
             IMAGE_URI="$ECR_REGISTRY/$REPO_NAME:$IMAGE_TAG"
 
             if [ ! -f "$FOLDER/Dockerfile" ]; then
-              echo "⚠️ No Dockerfile in $FOLDER, skipping..."
+              echo "No Dockerfile in $FOLDER, skipping..."
               continue
             fi
 
-            echo "🚀 Building $service"
+            if [ ! -f "$FOLDER/deployment.yml" ]; then
+              echo "No deployment.yml in $FOLDER, skipping..."
+              continue
+            fi
 
-            aws ecr describe-repositories --repository-names $REPO_NAME >/dev/null 2>&1 || \
-              aws ecr create-repository \
-                --repository-name $REPO_NAME \
-                --image-scanning-configuration scanOnPush=true
+            echo "Building frontend: $service"
 
-            docker build -t $IMAGE_URI $FOLDER
-            docker push $IMAGE_URI
+            aws ecr describe-repositories \
+              --repository-names "$REPO_NAME" \
+              --region "$AWS_REGION" >/dev/null 2>&1 || \
+            aws ecr create-repository \
+              --repository-name "$REPO_NAME" \
+              --image-scanning-configuration scanOnPush=true \
+              --region "$AWS_REGION"
 
-            sed -i "s|image:.*|image: $IMAGE_URI|g" "$FOLDER/deployment.yml"
+            docker build -t "$IMAGE_URI" "$FOLDER"
+            docker push "$IMAGE_URI"
+
+            # Update first application image entry
+            sed -i "0,/image:.*/s|image:.*|image: $IMAGE_URI|" "$FOLDER/deployment.yml"
           done
 
-          # -------- Backend --------
+          # Backend
           FOLDER="backend"
           REPO_NAME="shopping-site-backend"
           IMAGE_URI="$ECR_REGISTRY/$REPO_NAME:$IMAGE_TAG"
 
-          echo "🚀 Building backend"
+          if [ ! -f "$FOLDER/Dockerfile" ]; then
+            echo "Backend Dockerfile not found!"
+            exit 1
+          fi
 
-          aws ecr describe-repositories --repository-names $REPO_NAME >/dev/null 2>&1 || \
-            aws ecr create-repository \
-              --repository-name $REPO_NAME \
-              --image-scanning-configuration scanOnPush=true
+          if [ ! -f "$FOLDER/backend-deployment.yml" ]; then
+            echo "Backend deployment YAML not found!"
+            exit 1
+          fi
 
-          docker build -t $IMAGE_URI $FOLDER
-          docker push $IMAGE_URI
+          echo "Building backend"
 
-          sed -i "s|image:.*|image: $IMAGE_URI|g" "$FOLDER/backend-deployment.yml"
+          aws ecr describe-repositories \
+            --repository-names "$REPO_NAME" \
+            --region "$AWS_REGION" >/dev/null 2>&1 || \
+          aws ecr create-repository \
+            --repository-name "$REPO_NAME" \
+            --image-scanning-configuration scanOnPush=true \
+            --region "$AWS_REGION"
 
-      # -------------------------
-      # Commit YAML changes
-      # -------------------------
-      - name: 🔄 Commit updated YAML files
+          docker build -t "$IMAGE_URI" "$FOLDER"
+          docker push "$IMAGE_URI"
+
+          sed -i "0,/image:.*/s|image:.*|image: $IMAGE_URI|" "$FOLDER/backend-deployment.yml"
+
+      # Commit updated Kubernetes YAML files
+      - name: Commit updated YAML files
         run: |
-          git config --global user.name "GitHub Actions"
-          git config --global user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
 
-          git add frontend/**/deployment.yml backend/backend-deployment.yml
-          git commit -m "🔄 Update image tags after build [skip ci]" || echo "No changes"
-          git push origin main || echo "Nothing to push"
+          git add -u -- frontend backend
 
-      
-      # -------------------------
-      # Prevent CI loop
-      # -------------------------
-      - name: 🧠 Skip loop if commit was automated
-        if: contains(github.event.head_commit.message, '[skip ci]')
-        run: echo "Skipping re-triggered build"
+          if ! git diff --cached --quiet; then
+            git commit -m "Update image tags after build [skip ci]"
+            git push origin HEAD:main
+          else
+            echo "No YAML changes to commit"
+          fi
